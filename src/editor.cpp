@@ -874,7 +874,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   }
   if (geometry().isEmpty())
     setGeometry(QGuiApplication::primaryScreen()->geometry());
-  cursor_ = mapFromGlobal(QCursor::pos());
+  cursor_ = capture_.initialPointer.value_or(mapFromGlobal(QCursor::pos()));
 
   // Constructing QPlainTextEdit initializes substantial style/layout state.
   // Keep it off the launch path; beginText() creates it on first use.
@@ -955,6 +955,25 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
   connect(&reopenWatcher_, &QFutureWatcher<ReopenResult>::finished, this,
           [this] { completeReopenRecent(reopenWatcher_.result()); });
 
+  connect(&windowCaptureWatcher_, &QFutureWatcher<WindowCaptureJob>::finished,
+          this, [this] {
+            capturePending_ = false;
+            WindowCaptureJob job = windowCaptureWatcher_.result();
+            if (job.image.isNull()) {
+              setStatus(QStringLiteral("%1 · Select again or press Ctrl+A for the monitor")
+                            .arg(job.error));
+              update();
+              return;
+            }
+            OperationLog log = currentOperationLog();
+            log.previewSize = (QSizeF(job.image.size()) / liveMonitor_.scale).toSize();
+            adoptImage(std::move(job.image), std::move(log), CaptureMode::Window,
+                       QStringLiteral("Window captured · Copy or Save to output"));
+            job.target.rect = QRect(QPoint(), capture_.previewSize);
+            capture_.windows = {std::move(job.target)};
+            update();
+          });
+
   connect(&snapshotWatcher_, &QFutureWatcher<bool>::finished, this, [this] {
     snapshotBusy_ = false;
     snapshotWriteOk_ = snapshotWatcher_.result();
@@ -986,8 +1005,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
             switch (pendingMode_) {
             case CaptureMode::Smart:
               smartMode_ = true;
-              hoveredWindow_ = windowAt(cursor_);
-              setStatus({});
+              selectInitialWindow();
               break;
             case CaptureMode::Fullscreen:
               selection_ = QRectF(QPointF(), capture_.previewSize);
@@ -1067,8 +1085,7 @@ CaptureEditor::CaptureEditor(CaptureData capture, CaptureMode mode,
     else
       enterSelectedCapture(editStatus);
   } else if (mode == CaptureMode::Smart) {
-    hoveredWindow_ = windowAt(cursor_);
-    setStatus({});
+    selectInitialWindow();
   } else if (mode == CaptureMode::Window) {
     windowMode_ = true;
     hoveredWindow_ = windowAt(cursor_);
@@ -3743,6 +3760,20 @@ void CaptureEditor::dismissEditor(bool remember) {
 void CaptureEditor::chooseWindow(int index) {
   if (index < 0 || index >= capture_.windows.size())
     return;
+  if (capture_.preferFocusedWindow) {
+    hoveredWindow_ = index;
+    capturePending_ = true;
+    setStatus(QStringLiteral("Capturing selected window…"));
+    update();
+    windowCaptureWatcher_.setFuture(QtConcurrent::run([target = capture_.windows.at(index)] {
+      WindowCaptureJob job;
+      job.target = target;
+      if (!captureWindowSurface(target.stableId, job.image, job.error))
+        job.image = {};
+      return job;
+    }));
+    return;
+  }
   selection_ = QRectF(capture_.windows.at(index).rect);
   redactionBaseStale_ = true;
   smartMode_ = false;
@@ -3751,6 +3782,27 @@ void CaptureEditor::chooseWindow(int index) {
   enterSelectedCapture(QStringLiteral(
       "Window selected · Select moves layers · Ctrl+wheel zooms · outer handles "
       "crop"));
+}
+
+void CaptureEditor::selectInitialWindow() {
+  keyboardWindowSelection_ = false;
+  hoveredWindow_ = windowAt(cursor_);
+  if (!capture_.preferFocusedWindow) {
+    setStatus({});
+    return;
+  }
+  // Use keyboard focus when the pointer is outside the capture monitor or
+  // the compositor has not reported its position yet.
+  if (hoveredWindow_ < 0 && !capture_.initialPointer &&
+      !capture_.focusedWindowId.isEmpty()) {
+    for (int index = 0; index < capture_.windows.size(); ++index) {
+      if (capture_.windows.at(index).stableId == capture_.focusedWindowId) {
+        hoveredWindow_ = index;
+        break;
+      }
+    }
+  }
+  setStatus(QStringLiteral("Click or Enter captures the highlighted window · Ctrl+A captures the monitor"));
 }
 
 void CaptureEditor::ensureTextEditor() {
@@ -3993,6 +4045,7 @@ void CaptureEditor::selectWindowInDirection(int key) {
   if (next < 0)
     return;
   hoveredWindow_ = next;
+  keyboardWindowSelection_ = true;
   setStatus(QStringLiteral("%1 · Super+Arrows choose · Enter captures")
                 .arg(capture_.windows.at(next).title));
 }
@@ -4251,13 +4304,6 @@ void CaptureEditor::finish(OutputMode mode) {
                          : error;
       return;
     }
-    if (mode == OutputMode::Copy || mode == OutputMode::Both || autosave) {
-      if (!copyPngFileToClipboard(exportPath, error)) {
-        QFile::remove(exportPath);
-        result.error = error;
-        return;
-      }
-    }
     if (mode == OutputMode::Save || mode == OutputMode::Both || autosave) {
       result.saved = moveSnapshotToScreenshots(exportPath, error, appSlug);
       if (result.saved.isEmpty()) {
@@ -4265,6 +4311,24 @@ void CaptureEditor::finish(OutputMode mode) {
         result.error = error;
         return;
       }
+    }
+    if (mode == OutputMode::Copy || mode == OutputMode::Both || autosave) {
+      const bool copied = copyPngFileToClipboard(
+          result.saved.isEmpty() ? exportPath : result.saved, error);
+      if (result.saved.isEmpty())
+        QFile::remove(exportPath);
+      if (!copied) {
+        result.error = error;
+        if (!result.saved.isEmpty()) {
+          sendCaptureNotification(QStringLiteral("Screenshot saved · Clipboard copy failed"),
+                                  result.saved, log.recentId, launcher);
+          result.error = QStringLiteral("Clipboard copy failed · Saved to %1")
+                             .arg(result.saved);
+        }
+        return;
+      }
+    }
+    if (!result.saved.isEmpty()) {
       // Under --notify, the toast is the completion UI for every saved
       // capture; otherwise a fresh or edited capture keeps its timed preview.
       const bool preview = (savedPreview || autosave) && !notifySavedCaptures();
@@ -4288,8 +4352,6 @@ void CaptureEditor::finish(OutputMode mode) {
         if (document)
           document->finishSavedPreview(log, result.saved);
       }
-    } else {
-      QFile::remove(exportPath);
     }
   }));
 }
@@ -4557,11 +4619,20 @@ void CaptureEditor::keyPressEvent(QKeyEvent *event) {
     }
     if ((windowMode_ || smartMode_) &&
         (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)) {
+      if (dragging_ || event->isAutoRepeat())
+        return;
       if (smartMode_ && (hoveredWindow_ < 0 ||
-                         event->modifiers().testFlag(Qt::ControlModifier)))
-        selectFullscreen();
-      else
+                         event->modifiers().testFlag(Qt::ControlModifier))) {
+        if (!capture_.preferFocusedWindow ||
+            event->modifiers().testFlag(Qt::ControlModifier))
+          selectFullscreen();
+        else {
+          setStatus(QStringLiteral("Click a window, drag a region, or use Ctrl+A for the monitor"));
+          update();
+        }
+      } else {
         chooseWindow(hoveredWindow_);
+      }
       return;
     }
     if (!windowMode_ && !dragging_ && event->key() == Qt::Key_R &&
@@ -4897,6 +4968,8 @@ void CaptureEditor::enterEvent(QEnterEvent *event) {
   QWidget::enterEvent(event);
   if (phase_ != Phase::Select || dragging_)
     return;
+  if (capture_.preferFocusedWindow && !QRectF(rect()).contains(event->position()))
+    return;
   const QRegion oldVisual = pointerMotionRegion(cursor_);
   const int oldHoveredWindow = hoveredWindow_;
   // The constructor runs before Wayland gives the overlay pointer focus.
@@ -4905,7 +4978,7 @@ void CaptureEditor::enterEvent(QEnterEvent *event) {
   if (capturePending_)
     return;
   trackRecentsHover();
-  if (smartMode_ || windowMode_)
+  if ((smartMode_ || windowMode_) && !keyboardWindowSelection_)
     hoveredWindow_ = recentsOpen_ ? -1 : windowAt(cursor_);
   updatePointerCursor();
   QRegion damage = oldVisual | pointerMotionRegion(cursor_);
@@ -5368,24 +5441,35 @@ void CaptureEditor::mouseMoveEvent(QMouseEvent *event) {
     panAnchor_ = event->position();
     return;
   }
+  if (phase_ == Phase::Select && !dragging_ && capture_.preferFocusedWindow &&
+      !QRectF(rect()).contains(event->position()))
+    return;
   LiveCanvas oldCanvas;
   const QRegion oldPointerVisual = pointerMotionRegion(cursor_, &oldCanvas);
   const QRectF oldSelection = selection_;
   const int oldHoveredWindow = hoveredWindow_;
+  const bool moved = cursor_ != event->position();
   cursor_ = event->position();
   if (phase_ == Phase::Export)
     return;
   if (capturePending_)
     return;
   if (phase_ == Phase::Select) {
+    if (keyboardWindowSelection_ && moved) {
+      keyboardWindowSelection_ = false;
+      if (capture_.preferFocusedWindow) {
+        setStatus({});
+        update();
+      }
+    }
     if (!dragging_)
       trackRecentsHover();
     if (smartMode_) {
       if (dragging_)
         selection_ = normalizedSelection(dragStart_, cursor_);
-      else
+      else if (!keyboardWindowSelection_)
         hoveredWindow_ = recentsOpen_ ? -1 : windowAt(cursor_);
-    } else if (windowMode_)
+    } else if (windowMode_ && !keyboardWindowSelection_)
       hoveredWindow_ = recentsOpen_ ? -1 : windowAt(cursor_);
     else if (dragging_)
       selection_ = normalizedSelection(dragStart_, cursor_);
@@ -5787,6 +5871,7 @@ void CaptureEditor::mousePressEvent(QMouseEvent *event) {
     return;
   }
   if (phase_ == Phase::Select) {
+    keyboardWindowSelection_ = false;
     trackRecentsHover();
     if (recentsOpen_) {
       if (const int recent = recentAt(cursor_); recent >= 0)
@@ -6982,8 +7067,11 @@ void CaptureEditor::returnToSelect() {
 }
 
 QRectF CaptureEditor::scrollPillRect() const {
+  // A direct window image uses window-local coordinates, so it cannot seed
+  // a live monitor region here. Scroll capture can start in the picker.
   if (phase_ != Phase::Edit || !hasLiveScreen() || dragging_ ||
-      capturePending_ || busy_)
+      capturePending_ || busy_ ||
+      (handedImage_ && editedMode_ == CaptureMode::Window))
     return {};
   const QRectF image = editImageRect();
   if (image.isEmpty())
@@ -7287,6 +7375,10 @@ QVector<QPair<QString, QString>> CaptureEditor::captureHotkeyEntries() const {
                {QStringLiteral("R"), QStringLiteral("Last region")},
                {QStringLiteral("S"), QStringLiteral("Scrolling region")},
                {QStringLiteral("Esc"), QStringLiteral("Close")}};
+  if (smartMode_ && capture_.preferFocusedWindow) {
+    hotkeys.insert(0, {QStringLiteral("Enter"), QStringLiteral("Selected window")});
+    hotkeys.insert(1, {QStringLiteral("Ctrl+A"), QStringLiteral("Fullscreen")});
+  }
   if (!scrollMode_ && !windowMode_)
     hotkeys.insert(hotkeys.size() - 1,
                    {QStringLiteral("Tab"),
@@ -7305,6 +7397,15 @@ QVector<QPair<QString, QString>> CaptureEditor::captureHotkeyEntries() const {
 }
 
 void CaptureEditor::paintSelect(QPainter &painter) {
+  if (phase_ == Phase::Export && handedImage_) {
+    // A window image or stitched capture is not the frozen monitor frame.
+    // Clear the picker while it saves so the desktop shows through.
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.fillRect(rect(), Qt::transparent);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+    drawStatusPill(painter, rect(), status_);
+    return;
+  }
   if (capture_.source.isNull()) {
     painter.fillRect(rect(), chromeAlpha(chromeTheme().scrim, kBackdropDim));
     drawStatusPill(painter, rect(), status_);
@@ -7320,7 +7421,8 @@ void CaptureEditor::paintSelect(QPainter &painter) {
   const bool smartWindow = smartMode_ && !dragging_ && hoveredWindow_ >= 0 &&
                            hoveredWindow_ < capture_.windows.size();
   const bool smartFullscreen =
-      smartMode_ && !dragging_ && !recentsOpen_ && hoveredWindow_ < 0;
+      smartMode_ && !dragging_ && !recentsOpen_ && hoveredWindow_ < 0 &&
+      !keyboardWindowSelection_;
   const bool targetWindow = windowMode_ || smartWindow;
   const bool haveHole =
       exporting ? !selection_.isEmpty()

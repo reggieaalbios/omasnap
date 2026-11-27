@@ -676,6 +676,32 @@ bool runSmartSelectionSmoke(QApplication &application, QString &error) {
   }
   windowEditor.close();
 
+  {
+    CaptureData overlapping = capture;
+    overlapping.preferFocusedWindow = true;
+    overlapping.focusedWindowId = QStringLiteral("w1");
+    overlapping.initialPointer = QPointF(180, 150);
+    overlapping.windows.push_back({QRect(150, 130, 120, 100),
+                                  QStringLiteral("w2"), QStringLiteral("popup"), {}});
+    CaptureEditor picker(overlapping, CaptureEditor::CaptureMode::Smart);
+    prepare(picker);
+    const QPointF overlap(180, 150);
+    QEnterEvent enter(overlap, overlap, picker.mapToGlobal(overlap.toPoint()));
+    QApplication::sendEvent(&picker, &enter);
+    // An off-surface enter cannot clear the window picked at launch.
+    const QPointF outside(-80, 150);
+    QEnterEvent outsideEnter(outside, outside, picker.mapToGlobal(outside.toPoint()));
+    QApplication::sendEvent(&picker, &outsideEnter);
+    const QImage ui = picker.grab().toImage();
+    if (!colorNear(grabLogicalPixel(ui, picker, QPointF(245, 205)), sourceColor, 2) ||
+        !colorNear(grabLogicalPixel(ui, picker, QPointF(310, 250)),
+                   dimmedSelectColor(sourceColor), 2)) {
+      error = QStringLiteral("The focused window hid the top window under the pointer");
+      return false;
+    }
+    picker.close();
+  }
+
   CaptureEditor fullscreenEditor(capture, CaptureEditor::CaptureMode::Smart);
   prepare(fullscreenEditor);
   QTest::mouseMove(&fullscreenEditor, QPoint(700, 500), 20);
@@ -2661,6 +2687,10 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       error = QStringLiteral("Fresh capture opened the editor instead of outputting");
       return false;
     }
+    if (mode == Mode::Scroll && editor.grab().toImage().pixelColor(20, 20).alpha() != 0) {
+      error = QStringLiteral("Export painted the captured image over the desktop");
+      return false;
+    }
     if (mode == Mode::Region) {
       if (!QTest::qWaitFor([&] { return !editor.isVisible(); }, 2000) || pin.isEmpty()) {
         error = QStringLiteral("History persistence held up the corner preview or overlay dismissal");
@@ -3167,27 +3197,58 @@ bool runPostCaptureChecks(QString &error, bool autosave) {
       return false;
     }
   }
-  // Failures preserve the captured pixels in an editable recovery surface
-  // and leave no abandoned pin document. Clipboard failure never launches.
+  // A failed clipboard copy keeps an autosaved PNG and the editable capture.
+  // Neither clipboard nor preview failure leaves a pin document behind.
   for (const bool clipboardFailure : {true, false}) {
     qputenv("OMASNAP_TEST_COPY_FAIL", clipboardFailure ? "1" : "");
     const QDir runtime(secureRuntimeDirectory());
     const auto before = runtime.entryList({QStringLiteral("pin-*")}, QDir::Files);
+    const QDir savedDir(qEnvironmentVariable("OMASNAP_SCREENSHOT_DIR"));
+    const auto savedBefore = savedDir.entryList({QStringLiteral("*.png")}, QDir::Files);
     CaptureEditor editor(capture, Mode::Fullscreen, QuickOutputMode::CopyAndPreview);
-    bool launchCalled = false;
-    editor.setProcessLauncherForTest([&](const QString &, const QStringList &) {
-      launchCalled = true;
+    bool previewCalled = false;
+    bool notified = false;
+    editor.setProcessLauncherForTest([&](const QString &program, const QStringList &) {
+      if (program == QStringLiteral("omarchy-notification-send"))
+        notified = true;
+      else
+        previewCalled = true;
       return false;
     });
     editor.show();
     editor.waitForExport();
+    const auto savedAfter = savedDir.entryList({QStringLiteral("*.png")}, QDir::Files);
+    QString savedPath;
+    for (const auto &name : savedAfter) {
+      if (!savedBefore.contains(name))
+        savedPath = savedDir.filePath(name);
+    }
     if (!editor.isVisible() || !editor.editingForTest() ||
-        launchCalled == clipboardFailure ||
+        previewCalled == clipboardFailure || notified != (autosave && clipboardFailure) ||
+        savedAfter.size() != savedBefore.size() + (autosave ? 1 : 0) ||
+        (autosave && (QImage(savedPath).isNull() ||
+                      !editor.statusForTest().contains(savedPath))) ||
         runtime.entryList({QStringLiteral("pin-*")}, QDir::Files) != before) {
       error = QStringLiteral("Post-capture failure lost recovery or leaked a pin");
       return false;
     }
     editor.close();
+  }
+  qunsetenv("OMASNAP_TEST_COPY_FAIL");
+  QFile blocked(directory.filePath(QStringLiteral("blocked")));
+  if (!blocked.open(QIODevice::WriteOnly))
+    return false;
+  blocked.close();
+  qputenv("OMASNAP_SCREENSHOT_DIR", blocked.fileName().toUtf8());
+  const QImage previousClipboard(clipboard);
+  CaptureEditor editor(capture, Mode::Fullscreen, QuickOutputMode::Both);
+  editor.show();
+  editor.waitForExport();
+  if (!editor.isVisible() || !editor.editingForTest() ||
+      editor.renderCurrentOutput().isNull() ||
+      QImage(clipboard) != previousClipboard) {
+    error = QStringLiteral("Save failure lost the image or changed the clipboard");
+    return false;
   }
   return true;
 }

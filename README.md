@@ -251,6 +251,12 @@ omasnap fullscreen
 omasnap smart
 ```
 
+Use `omasnap --focused-window smart` to capture the topmost targeted window
+directly from Hyprland. The picker can use the focused window until the
+pointer enters. Click or press Enter on the highlighted window, drag a screen
+region, or use Ctrl+A for the monitor. Direct window capture can fail if a
+window closes before confirmation.
+
 These options choose what is initially selected. Completing a selection saves it, copies it,
 and shows a preview that fades after 7 seconds of idle time unless kept. Existing
 previews and pins are ordinary compositor windows and remain visible in later

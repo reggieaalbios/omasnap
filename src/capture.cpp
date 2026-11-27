@@ -33,6 +33,8 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QLockFile>
+#include <QSet>
 #include <QStandardPaths>
 #include <QtTypes>
 
@@ -478,6 +480,10 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
                               .toObject()
                               .value(QStringLiteral("id"))
                               .toInt();
+    monitor.specialWorkspaceId = object.value(QStringLiteral("specialWorkspace"))
+                                     .toObject()
+                                     .value(QStringLiteral("id"))
+                                     .toInt();
     return !monitor.name.isEmpty() && logicalWidth > 0 && logicalHeight > 0;
   }
 
@@ -487,17 +493,45 @@ bool parseMonitor(const QByteArray &json, MonitorInfo &monitor,
 
 QVector<WindowTarget> parseWindows(const QByteArray &json,
                                    const MonitorInfo &monitor) {
-  QVector<WindowTarget> result;
   const QJsonDocument document = QJsonDocument::fromJson(json);
   if (!document.isArray())
-    return result;
+    return {};
 
-  for (const QJsonValue value : document.array()) {
+  const auto windows = document.array();
+  const auto workspaceId = [](const QJsonObject &window) {
+    return window.value(QStringLiteral("workspace")).toObject()
+        .value(QStringLiteral("id")).toInt();
+  };
+  const auto mapped = [](const QJsonObject &window) {
+    return window.value(QStringLiteral("mapped")).toBool(true) &&
+           !window.value(QStringLiteral("hidden")).toBool() &&
+           window.value(QStringLiteral("visible")).toBool(true);
+  };
+  QSet<int> fullscreenWorkspaces;
+  for (const auto &value : windows) {
+    const QJsonObject window = value.toObject();
+    if (mapped(window) && window.value(QStringLiteral("fullscreen")).toInt() != 0)
+      fullscreenWorkspaces.insert(workspaceId(window));
+  }
+
+  // Preserve Hyprland's order within each render pass. The raw clients list
+  // interleaves tiled, fullscreen, floating, special, and pinned windows.
+  enum Pass { Tiled, Fullscreen, Floating, PassesPerWorkspace };
+  constexpr int pinnedPass = 2 * PassesPerWorkspace;
+  std::array<QVector<WindowTarget>, pinnedPass + 1> passes;
+  for (const QJsonValue value : windows) {
     const QJsonObject object = value.toObject();
-    if (object.value(QStringLiteral("workspace"))
-            .toObject()
-            .value(QStringLiteral("id"))
-            .toInt() != monitor.workspaceId)
+    if (!mapped(object))
+      continue;
+    const int workspace = workspaceId(object);
+    const bool special = monitor.specialWorkspaceId != 0 && workspace == monitor.specialWorkspaceId;
+    const bool pinned = object.value(QStringLiteral("pinned")).toBool();
+    if (!pinned && !special && workspace != monitor.workspaceId)
+      continue;
+    const bool floating = object.value(QStringLiteral("floating")).toBool();
+    const bool fullscreen = object.value(QStringLiteral("fullscreen")).toInt() != 0;
+    if (!pinned && !fullscreen && fullscreenWorkspaces.contains(workspace) &&
+        (!floating || !object.value(QStringLiteral("allowedOverFullscreen")).toBool()))
       continue;
 
     const QJsonArray at = object.value(QStringLiteral("at")).toArray();
@@ -516,9 +550,14 @@ QVector<WindowTarget> parseWindows(const QByteArray &json,
     QString title = object.value(QStringLiteral("title")).toString();
     if (title.isEmpty())
       title = appClass.isEmpty() ? QStringLiteral("window") : appClass;
-    result.push_back({rect, object.value(QStringLiteral("stableId")).toString(),
-                      std::move(title), std::move(appClass)});
+    const int workspacePass = fullscreen ? Fullscreen : floating ? Floating : Tiled;
+    const int pass = pinned ? pinnedPass : workspacePass + (special ? PassesPerWorkspace : 0);
+    passes[pass].push_back({rect, object.value(QStringLiteral("stableId")).toString(),
+                           std::move(title), std::move(appClass)});
   }
+  QVector<WindowTarget> result;
+  for (auto &pass : passes)
+    result.append(std::move(pass));
   return result;
 }
 
@@ -1381,7 +1420,15 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
   // Window discovery is independent of the screen grab, so let the hyprctl
   // round trip overlap the in-process output capture.
   QProcess clients;
+  QProcess activeWindow;
+  QProcess pointer;
   if (includeWindows) {
+    if (capture.preferFocusedWindow) {
+      activeWindow.start(QStringLiteral("hyprctl"),
+                         {QStringLiteral("activewindow"), QStringLiteral("-j")});
+      pointer.start(QStringLiteral("hyprctl"),
+                    {QStringLiteral("cursorpos"), QStringLiteral("-j")});
+    }
     clients.setProcessChannelMode(QProcess::SeparateChannels);
     clients.start(QStringLiteral("hyprctl"),
                   {QStringLiteral("clients"), QStringLiteral("-j")});
@@ -1413,6 +1460,25 @@ bool captureMonitorPixels(const MonitorInfo &monitor, CaptureData &capture,
       capture.windows =
           parseWindows(clients.readAllStandardOutput(), capture.monitor);
     startupTimingMark("hyprctl clients collected");
+  }
+  if (capture.preferFocusedWindow) {
+    const auto result = [](QProcess &process) {
+      if (process.state() != QProcess::NotRunning && !process.waitForFinished(500)) {
+        process.kill();
+        process.waitForFinished(100);
+      }
+      return QJsonDocument::fromJson(process.readAllStandardOutput()).object();
+    };
+    const auto active = result(activeWindow);
+    if (active.value(QStringLiteral("mapped")).toBool() &&
+        !active.value(QStringLiteral("hidden")).toBool())
+      capture.focusedWindowId = active.value(QStringLiteral("stableId")).toString();
+    const auto cursor = result(pointer);
+    const auto x = cursor.value(QStringLiteral("x"));
+    const auto y = cursor.value(QStringLiteral("y"));
+    const QPointF global(x.toDouble(), y.toDouble());
+    if (x.isDouble() && y.isDouble() && QRectF(geometry).contains(global))
+      capture.initialPointer = global - geometry.topLeft();
   }
   return true;
 }
@@ -1759,7 +1825,8 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
   log.recentId = QUuid::createUuid().toString(QUuid::Id128);
   setPngLogicalSize(image, log.previewSize);
   QString recentError;
-  if (!recordRecentSnap(image, log, image, recentError))
+  const bool remembered = recordRecentSnap(image, log, image, recentError);
+  if (!remembered)
     qWarning().noquote() << recentError;
   if (mode == QuickOutputMode::Copy) {
     if (!copyImageToClipboard(image, error))
@@ -1767,30 +1834,27 @@ bool quickOutput(QImage image, QuickOutputMode mode, QString &error,
     sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
     return true;
   }
-  const QString path = temporarySnapshotPath();
+  const QString path = temporaryExportPath();
   if (path.isEmpty() || !saveTemporarySnapshot(image, path, error))
     return false;
-
-  if (mode == QuickOutputMode::Copy || mode == QuickOutputMode::Both) {
-    if (!copyPngFileToClipboard(path, error)) {
-      QFile::remove(path);
-      return false;
-    }
-  }
-  if (mode == QuickOutputMode::Save || mode == QuickOutputMode::Both) {
-    const QString saved = moveSnapshotToScreenshots(path, error);
-    if (saved.isEmpty())
-      return false;
-    if (mode == QuickOutputMode::Save)
-      sendCaptureNotification(QStringLiteral("Screenshot saved"), saved,
-                              log.recentId);
-    else
-      sendCaptureNotification(QStringLiteral("Screenshot saved and copied"),
-                              saved, log.recentId);
-  } else {
+  const QString saved = moveSnapshotToScreenshots(path, error);
+  if (saved.isEmpty()) {
     QFile::remove(path);
-    sendCaptureNotification(QStringLiteral("Screenshot copied to clipboard"));
+    if (remembered)
+      error += QStringLiteral(" · The image is available in recent captures");
+    sendCaptureNotification(error);
+    return false;
   }
+  const bool copy = mode == QuickOutputMode::Both;
+  if (copy && !copyPngFileToClipboard(saved, error)) {
+    const QString warning = QStringLiteral("Screenshot saved · Clipboard copy failed");
+    error = QStringLiteral("%1 to %2: %3").arg(warning, saved, error);
+    sendCaptureNotification(warning, saved, log.recentId);
+    return false;
+  }
+  sendCaptureNotification(copy ? QStringLiteral("Screenshot saved and copied")
+                               : QStringLiteral("Screenshot saved"),
+                          saved, log.recentId);
   return true;
 }
 
@@ -1841,30 +1905,58 @@ QString suggestedScreenshotPath(const QString &appSlug) {
   return suggestedScreenshotPathImpl(appSlug);
 }
 
-QString moveSnapshotToScreenshots(const QString &sourcePath, QString &error,
-                                  const QString &appSlug) {
+static QString publishScreenshot(const QString &sourcePath, QString &error,
+                                 const QString &appSlug) {
+  const QString runtime = secureRuntimeDirectory();
+  if (runtime.isEmpty()) {
+    error = QStringLiteral("Could not open screenshot runtime directory");
+    return {};
+  }
+  QLockFile lock(QDir(runtime).filePath(QStringLiteral("screenshot-publish.lock")));
+  if (!lock.tryLock(3000)) {
+    error = QStringLiteral("Could not reserve a screenshot filename");
+    return {};
+  }
   const QString targetPath = screenshotTargetPath(error, appSlug);
   if (targetPath.isEmpty())
     return {};
-  if (QFile::rename(sourcePath, targetPath))
-    return targetPath;
-  if (QFile::copy(sourcePath, targetPath)) {
-    QFile::remove(sourcePath);
-    return targetPath;
+
+  QFile source(sourcePath);
+  QSaveFile output(targetPath);
+  output.setDirectWriteFallback(false);
+  if (!source.open(QIODevice::ReadOnly) || source.size() == 0 ||
+      !output.open(QIODevice::WriteOnly) ||
+      !output.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+    error = QStringLiteral("Could not open screenshot destination: %1").arg(targetPath);
+    return {};
   }
-  error = QStringLiteral("Could not move screenshot snapshot to: %1")
-              .arg(targetPath);
-  return {};
+  QByteArray buffer(256 * 1024, Qt::Uninitialized);
+  while (!source.atEnd()) {
+    const qint64 size = source.read(buffer.data(), buffer.size());
+    if (size <= 0 || output.write(buffer.constData(), size) != size) {
+      output.cancelWriting();
+      error = QStringLiteral("Could not write screenshot: %1").arg(targetPath);
+      return {};
+    }
+  }
+  if (!output.commit()) {
+    error = QStringLiteral("Could not save screenshot: %1 · %2")
+                .arg(targetPath, output.errorString());
+    return {};
+  }
+  return targetPath;
+}
+
+QString moveSnapshotToScreenshots(const QString &sourcePath, QString &error,
+                                  const QString &appSlug) {
+  const QString path = publishScreenshot(sourcePath, error, appSlug);
+  if (!path.isEmpty())
+    QFile::remove(sourcePath);
+  return path;
 }
 
 QString copySnapshotToScreenshots(const QString &sourcePath, QString &error) {
-  const QString targetPath = screenshotTargetPath(error, {});
-  if (targetPath.isEmpty())
-    return {};
-  if (QFile::copy(sourcePath, targetPath))
-    return targetPath;
-  error = QStringLiteral("Could not save screenshot to: %1").arg(targetPath);
-  return {};
+  return publishScreenshot(sourcePath, error, {});
 }
 
 QString temporarySnapshotPath() {

@@ -580,6 +580,7 @@ private:
   void beginText(const QPointF &point, int annotationIndex = -1,
                  int lineCapacity = 1);
   void chooseWindow(int index);
+  void selectInitialWindow();
   void setScrollMode(bool enabled);
   void selectFullscreen();
   /// Back from the editor to the select phase: the op log is dropped and the
@@ -866,6 +867,7 @@ private:
   QPointF textSizeIntentOrigin_;
   bool usingCustomColor_ = false;
   int hoveredWindow_ = -1;
+  bool keyboardWindowSelection_ = false;
   int colorIndex_ = 0;
   PaletteConfig paletteConfig_ = defaultPaletteConfig();
   QColor customColor_;
@@ -925,6 +927,12 @@ private:
     QString error;
   };
   QFutureWatcher<CaptureJob> captureWatcher_;
+  struct WindowCaptureJob {
+    WindowTarget target;
+    QImage image;
+    QString error;
+  };
+  QFutureWatcher<WindowCaptureJob> windowCaptureWatcher_;
   bool capturePending_ = false;
   bool captureStarted_ = false;
   bool firstPaintReported_ = false;

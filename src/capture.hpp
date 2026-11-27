@@ -28,6 +28,7 @@ struct MonitorInfo {
   QSize pixelSize;
   qreal scale = 1.0;
   int workspaceId = 0;
+  int specialWorkspaceId = 0;
 };
 
 struct WindowTarget {
@@ -46,6 +47,9 @@ struct CaptureData {
   QVector<WindowTarget> windows;
   /** Loaded documents retain their exact pixel dimensions during rendering. */
   bool preserveSourceResolution = false;
+  bool preferFocusedWindow = false;
+  QString focusedWindowId;
+  std::optional<QPointF> initialPointer; // monitor-local logical coordinates
 };
 
 enum class BackgroundStyle {
@@ -260,6 +264,8 @@ private:
 };
 
 [[nodiscard]] bool captureOutputSurface(const MonitorInfo &monitor,
+                                        QImage &image, QString &error);
+[[nodiscard]] bool captureWindowSurface(const QString &stableId,
                                         QImage &image, QString &error);
 [[nodiscard]] QString operationLogPath(const QString &imagePath);
 [[nodiscard]] bool saveOperationLog(const QString &path, const OperationLog &log,

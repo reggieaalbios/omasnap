@@ -280,6 +280,11 @@ int main(int argc, char **argv) {
       filePath = reopenedRecent->sourcePath;
   }
   const bool editingImage = clipboardInput || !filePath.isEmpty();
+  const bool focusedWindow = parser.isSet(QStringLiteral("focused-window"));
+  if (focusedWindow && (editingImage || captureMode != CaptureEditor::CaptureMode::Smart)) {
+    qCritical() << "--focused-window requires smart capture mode";
+    return 2;
+  }
   if (editingImage && quickOutputMode != QuickOutputMode::None) {
     qCritical()
         << "Quick output options cannot be combined with an image input";
@@ -320,6 +325,7 @@ int main(int argc, char **argv) {
   }
 
   CaptureData capture;
+  capture.preferFocusedWindow = focusedWindow;
   OperationLog restoredLog;
   QString error;
   std::shared_ptr<PinSnapshotFile> pinDocument;
@@ -416,13 +422,21 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  QScreen *targetScreen = QGuiApplication::primaryScreen();
+  QScreen *targetScreen = nullptr;
   for (QScreen *screen : QGuiApplication::screens()) {
     if (screen->name() == capture.monitor.name) {
       targetScreen = screen;
       break;
     }
   }
+  if (!targetScreen && focusedWindow) {
+    const auto message = QStringLiteral("Screenshot cancelled: The capture monitor is unavailable");
+    qWarning().noquote() << message;
+    sendCaptureNotification(message);
+    return 1;
+  }
+  if (!targetScreen)
+    targetScreen = QGuiApplication::primaryScreen();
 
   if (!editingImage) {
     qInfo().noquote() << QStringLiteral(
@@ -436,6 +450,15 @@ int main(int argc, char **argv) {
   const QSize editingPreview = capture.previewSize;
   CaptureEditor editor(std::move(capture), captureMode, quickOutputMode,
                        restoredLog, nullptr, editorWindowMode && !editingImage);
+  if (focusedWindow) {
+    QObject::connect(&application, &QGuiApplication::screenRemoved, &editor,
+                     [&editor, targetScreen](QScreen *screen) {
+      if (screen != targetScreen)
+        return;
+      editor.close();
+      sendCaptureNotification(QStringLiteral("Screenshot closed: The capture monitor was disconnected"));
+    });
+  }
   editor.setPinDocument(std::move(pinDocument));
   if (reopenedRecent)
     editor.setEditingRecent(std::move(*reopenedRecent));

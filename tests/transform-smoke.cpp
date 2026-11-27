@@ -55,11 +55,24 @@ bool runTransformSmoke(QString &error) {
       "if [[ \"${1:-}\" == \"monitors\" ]]; then\n"
       "  printf '[{\"focused\":true,\"scale\":1.0,\"width\":300,"
       "\"height\":200,\"transform\":%s,\"name\":\"TEST-ROTATED\","
-      "\"x\":0,\"y\":0,\"activeWorkspace\":{\"id\":7}}]\\n' "
+      "\"x\":0,\"y\":0,\"activeWorkspace\":{\"id\":7},"
+      "\"specialWorkspace\":{\"id\":-97}}]\\n' "
       "\"$OMASNAP_TEST_TRANSFORM\"\n"
       "else\n"
-      "  printf '[{\"workspace\":{\"id\":7},\"at\":[0,0],\"size\":[100,100],"
-      "\"title\":\"Test window\",\"stableId\":\"w1\"}]\\n'\n"
+      "  cat <<'JSON'\n"
+      "[{\"workspace\":{\"id\":-97},\"at\":[0,0],\"size\":[100,100],"
+      "\"stableId\":\"dropdown\",\"floating\":true,\"allowedOverFullscreen\":true},\n"
+      "{\"workspace\":{\"id\":7},\"at\":[0,0],\"size\":[100,100],"
+      "\"stableId\":\"pinned\",\"floating\":true,\"pinned\":true},\n"
+      "{\"workspace\":{\"id\":-97},\"at\":[0,0],\"size\":[100,100],"
+      "\"stableId\":\"blocked\",\"floating\":true,\"allowedOverFullscreen\":false},\n"
+      "{\"workspace\":{\"id\":-97},\"at\":[0,0],\"size\":[100,100],"
+      "\"stableId\":\"scratchpad\",\"fullscreen\":1},\n"
+      "{\"workspace\":{\"id\":7},\"at\":[0,0],\"size\":[100,100],"
+      "\"stableId\":\"desktop\"},\n"
+      "{\"workspace\":{\"id\":-98},\"at\":[0,0],\"size\":[100,100],"
+      "\"stableId\":\"parked\",\"floating\":true}]\n"
+      "JSON\n"
       "fi\n");
   if (!writeExecutable(fakeHyprctl, hyprctlScript)) {
     error = QStringLiteral("Could not create transform-test commands");
@@ -87,10 +100,19 @@ bool runTransformSmoke(QString &error) {
     CaptureData rotatedCapture;
     if (!captureFocusedMonitor(rotatedCapture, true, error) ||
         rotatedCapture.monitor.geometry.size() != QSize(200, 300) ||
-        rotatedCapture.previewSize != QSize(200, 300) ||
-        rotatedCapture.windows.size() != 1) {
+        rotatedCapture.previewSize != QSize(200, 300)) {
       if (error.isEmpty())
         error = QStringLiteral("Quarter-turn monitor geometry was not swapped");
+      restoreEnvironment();
+      return false;
+    }
+    QStringList windowIds;
+    for (const auto &window : rotatedCapture.windows)
+      windowIds.append(window.stableId);
+    if (windowIds != QStringList{QStringLiteral("desktop"), QStringLiteral("scratchpad"),
+                                 QStringLiteral("dropdown"), QStringLiteral("pinned")}) {
+      error = QStringLiteral("Window hit targets did not follow compositor stacking order: %1")
+                  .arg(windowIds.join(QStringLiteral(", ")));
       restoreEnvironment();
       return false;
     }

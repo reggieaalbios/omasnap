@@ -1,7 +1,8 @@
-/** @fileoverview Captures native monitor outputs through Wayland protocols. */
+/** @fileoverview Captures monitor outputs and windows through Wayland. */
 #include "capture.hpp"
 #include "startup-timing.hpp"
 
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
 
@@ -32,11 +33,18 @@ struct OutputInfo {
   std::string name;
 };
 
+struct ToplevelInfo {
+  ext_foreign_toplevel_handle_v1 *handle = nullptr;
+  QString identifier;
+};
+
 struct CaptureState {
   wl_display *display = nullptr;
   wl_registry *registry = nullptr;
   wl_shm *shm = nullptr;
   ext_output_image_capture_source_manager_v1 *outputSourceManager = nullptr;
+  ext_foreign_toplevel_image_capture_source_manager_v1 *windowSourceManager = nullptr;
+  ext_foreign_toplevel_list_v1 *toplevelList = nullptr;
   ext_image_copy_capture_manager_v1 *captureManager = nullptr;
   ext_image_capture_source_v1 *source = nullptr;
   ext_image_copy_capture_session_v1 *session = nullptr;
@@ -44,6 +52,8 @@ struct CaptureState {
   wl_shm_pool *pool = nullptr;
   wl_buffer *buffer = nullptr;
   std::vector<std::unique_ptr<OutputInfo>> outputs;
+  std::vector<std::unique_ptr<ToplevelInfo>> toplevels;
+  bool captureToplevel = false;
   std::vector<uint32_t> shmFormats;
   uint32_t width = 0;
   uint32_t height = 0;
@@ -83,6 +93,14 @@ struct CaptureState {
     }
     if (outputSourceManager)
       ext_output_image_capture_source_manager_v1_destroy(outputSourceManager);
+    for (const auto &window : toplevels) {
+      if (window->handle)
+        ext_foreign_toplevel_handle_v1_destroy(window->handle);
+    }
+    if (toplevelList)
+      ext_foreign_toplevel_list_v1_destroy(toplevelList);
+    if (windowSourceManager)
+      ext_foreign_toplevel_image_capture_source_manager_v1_destroy(windowSourceManager);
     if (captureManager)
       ext_image_copy_capture_manager_v1_destroy(captureManager);
     if (buffer)
@@ -115,6 +133,34 @@ constexpr wl_output_listener kOutputListener{outputGeometry, outputMode,
                                              outputDone,     outputScale,
                                              outputName,     outputDescription};
 
+void toplevelClosed(void *data, ext_foreign_toplevel_handle_v1 *handle) {
+  auto &window = *static_cast<ToplevelInfo *>(data);
+  ext_foreign_toplevel_handle_v1_destroy(handle);
+  window.handle = nullptr;
+  window.identifier.clear();
+}
+void toplevelDone(void *, ext_foreign_toplevel_handle_v1 *) {}
+void toplevelText(void *, ext_foreign_toplevel_handle_v1 *, const char *) {}
+void toplevelIdentifier(void *data, ext_foreign_toplevel_handle_v1 *,
+                        const char *identifier) {
+  static_cast<ToplevelInfo *>(data)->identifier = QString::fromLatin1(identifier);
+}
+constexpr ext_foreign_toplevel_handle_v1_listener kToplevelListener{
+    toplevelClosed, toplevelDone, toplevelText, toplevelText, toplevelIdentifier};
+
+void listToplevel(void *data, ext_foreign_toplevel_list_v1 *,
+                  ext_foreign_toplevel_handle_v1 *handle) {
+  auto &state = *static_cast<CaptureState *>(data);
+  auto entry = std::make_unique<ToplevelInfo>();
+  entry->handle = handle;
+  ext_foreign_toplevel_handle_v1_add_listener(handle, &kToplevelListener,
+                                               entry.get());
+  state.toplevels.push_back(std::move(entry));
+}
+void listFinished(void *, ext_foreign_toplevel_list_v1 *) {}
+constexpr ext_foreign_toplevel_list_v1_listener kToplevelListListener{
+    listToplevel, listFinished};
+
 void registryGlobal(void *data, wl_registry *registry, uint32_t name,
                     const char *interface, uint32_t version) {
   auto &state = *static_cast<CaptureState *>(data);
@@ -128,7 +174,20 @@ void registryGlobal(void *data, wl_registry *registry, uint32_t name,
         static_cast<ext_image_copy_capture_manager_v1 *>(wl_registry_bind(
             registry, name, &ext_image_copy_capture_manager_v1_interface,
             std::min(version, 1U)));
-  } else if (std::strcmp(
+  } else if (state.captureToplevel &&
+             std::strcmp(interface, ext_foreign_toplevel_list_v1_interface.name) == 0) {
+    state.toplevelList = static_cast<ext_foreign_toplevel_list_v1 *>(
+        wl_registry_bind(registry, name, &ext_foreign_toplevel_list_v1_interface, 1));
+    ext_foreign_toplevel_list_v1_add_listener(state.toplevelList,
+                                               &kToplevelListListener, &state);
+  } else if (state.captureToplevel &&
+             std::strcmp(interface,
+                 ext_foreign_toplevel_image_capture_source_manager_v1_interface.name) == 0) {
+    state.windowSourceManager =
+        static_cast<ext_foreign_toplevel_image_capture_source_manager_v1 *>(
+            wl_registry_bind(registry, name,
+                &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1));
+  } else if (!state.captureToplevel && std::strcmp(
                  interface,
                  ext_output_image_capture_source_manager_v1_interface.name) ==
              0) {
@@ -138,7 +197,8 @@ void registryGlobal(void *data, wl_registry *registry, uint32_t name,
                 registry, name,
                 &ext_output_image_capture_source_manager_v1_interface,
                 std::min(version, 1U)));
-  } else if (std::strcmp(interface, wl_output_interface.name) == 0 &&
+  } else if (!state.captureToplevel &&
+             std::strcmp(interface, wl_output_interface.name) == 0 &&
              version >= 4) {
     auto output = std::make_unique<OutputInfo>();
     output->output = static_cast<wl_output *>(
@@ -260,6 +320,23 @@ bool dispatchUntil(CaptureState &state, const bool *done, int timeoutMs,
     }
   }
   return true;
+}
+
+void syncComplete(void *data, wl_callback *, uint32_t) {
+  *static_cast<bool *>(data) = true;
+}
+
+bool captureRoundtrip(CaptureState &state, QString &error) {
+  bool done = false;
+  constexpr wl_callback_listener listener{syncComplete};
+  const std::unique_ptr<wl_callback, decltype(&wl_callback_destroy)> sync(
+      wl_display_sync(state.display), wl_callback_destroy);
+  if (!sync) {
+    error = QStringLiteral("Could not enumerate Wayland capture sources");
+    return false;
+  }
+  wl_callback_add_listener(sync.get(), &listener, &done);
+  return dispatchUntil(state, &done, 1000, error);
 }
 
 bool createShmBuffer(CaptureState &state, QString &error) {
@@ -524,24 +601,25 @@ static bool captureCurrentSource(CaptureState &state, QImage &image, QString &er
   return true;
 }
 
-/** Connects to the display and binds the output-capture globals. */
-static bool connectOutputCaptureDisplay(CaptureState &state, QString &error) {
+/** Connects to the display and binds the globals for the requested source. */
+static bool connectCaptureDisplay(CaptureState &state, QString &error) {
   StartupTimingScope timing("Wayland connect + registry roundtrips");
   state.display = wl_display_connect(nullptr);
   if (!state.display) {
-    error = QStringLiteral("Could not connect to Wayland for output capture");
+    error = QStringLiteral("Could not connect to Wayland for screen capture");
     return false;
   }
   state.registry = wl_display_get_registry(state.display);
   wl_registry_add_listener(state.registry, &kRegistryListener, &state);
-  if (wl_display_roundtrip(state.display) < 0 ||
-      wl_display_roundtrip(state.display) < 0) {
-    error = QStringLiteral("Could not enumerate Wayland capture sources");
+  if (!captureRoundtrip(state, error) || !captureRoundtrip(state, error))
     return false;
-  }
-  if (!state.shm || !state.outputSourceManager || !state.captureManager) {
-    error = QStringLiteral(
-        "Compositor does not expose ext-image-copy-capture output capture");
+  const bool haveSource = state.captureToplevel
+                              ? state.toplevelList && state.windowSourceManager
+                              : state.outputSourceManager != nullptr;
+  if (!state.shm || !haveSource || !state.captureManager) {
+    error = state.captureToplevel
+                ? QStringLiteral("Compositor does not expose direct window capture")
+                : QStringLiteral("Compositor does not expose native output capture");
     return false;
   }
   return true;
@@ -556,7 +634,7 @@ bool captureOutputSurface(const MonitorInfo &monitor, QImage &image,
   }
 
   CaptureState state;
-  if (!connectOutputCaptureDisplay(state, error))
+  if (!connectCaptureDisplay(state, error))
     return false;
 
   const auto match =
@@ -579,6 +657,32 @@ bool captureOutputSurface(const MonitorInfo &monitor, QImage &image,
       QStringLiteral("Unsupported transform in native output capture"));
 }
 
+bool captureWindowSurface(const QString &stableId, QImage &image, QString &error) {
+  if (stableId.isEmpty()) {
+    error = QStringLiteral("Hyprland did not provide an ID for that window");
+    return false;
+  }
+  CaptureState state;
+  state.captureToplevel = true;
+  if (!connectCaptureDisplay(state, error))
+    return false;
+  const auto match = std::ranges::find_if(state.toplevels, [&](const auto &window) {
+    return window->identifier == stableId;
+  });
+  if (match == state.toplevels.end()) {
+    error = QStringLiteral("That window is no longer available");
+    return false;
+  }
+  state.source = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
+      state.windowSourceManager, (*match)->handle);
+  return captureCurrentSource(
+      state, image, error,
+      QStringLiteral("That window stopped providing a capture"),
+      QStringLiteral("Compositor could not capture that window"),
+      QStringLiteral("Could not decode the window capture"),
+      QStringLiteral("Could not orient the window capture"));
+}
+
 struct OutputCapture::State : capture_detail::CaptureState {};
 
 OutputCapture::OutputCapture() = default;
@@ -587,7 +691,7 @@ OutputCapture::~OutputCapture() = default;
 bool OutputCapture::open(const QString &outputName, QString &error) {
   close();
   auto state = std::make_unique<State>();
-  if (!connectOutputCaptureDisplay(*state, error))
+  if (!connectCaptureDisplay(*state, error))
     return false;
   const std::string wanted = outputName.toStdString();
   const auto match =

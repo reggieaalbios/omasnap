@@ -82,6 +82,10 @@ void configureCaptureCommandLine(QCommandLineParser &parser, bool beforeQt) {
   parser.addOption(fullscreenOption);
   parser.addOption(windowOption);
   parser.addOption(regionOption);
+  parser.addOption(QCommandLineOption(
+      QStringLiteral("focused-window"),
+      QStringLiteral("Capture smart-mode window targets directly, with the "
+                     "focused window as the initial fallback.")));
   const QCommandLineOption copyOption(
       QStringLiteral("copy"),
       QStringLiteral("Copy the capture without opening an editor or pin."));
